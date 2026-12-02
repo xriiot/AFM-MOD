@@ -23,7 +23,7 @@ constexpr float TICK_DT_60 = 0.25f; // 1 tick a 240 TPS equivale a 0.25 frames a
 constexpr int TICKS_PER_FRAME60 = 4;
 constexpr double SEARCH_BUDGET_MS = 8.0;
 
-// Estado global de simulacion del jugador fantasma (solo corre en el hilo principal de Cocos2d)
+// Estado global de simulacion aislada del jugador fantasma
 bool g_simulatingGhost = false;
 bool g_ghostDied = false;
 PlayerObject* g_ghostPrefix = nullptr;
@@ -52,6 +52,34 @@ enum class VehicleMode {
     Swing
 };
 
+enum class GhostInteractKind {
+    None,
+    VehiclePortal,
+    GravityPortal,
+    SizePortal,
+    SpeedPortal,
+    JumpPad,
+    GravityPad,
+    SpiderPad,
+    JumpOrb,
+    GravityOrb,
+    GreenOrb,
+    DropOrb,
+    SpiderOrb,
+    DashOrb
+};
+
+struct GhostObjectEntry {
+    GameObject* obj = nullptr;
+    GhostInteractKind kind = GhostInteractKind::None;
+    float impulse = 0.f;
+    bool toUpsideDown = false;
+    bool toMini = false;
+    float speedMult = 1.0f;
+    VehicleMode targetVehicle = VehicleMode::Cube;
+    bool dashGravityFlip = false;
+};
+
 struct PendingAction {
     bool down = false;
     int button = 1;
@@ -75,36 +103,6 @@ struct DelayDecision {
     bool fireNow = true;
     const char* reason = "OK";
 };
-
-struct ActivationSnapshot {
-    GameObject* obj = nullptr;
-    EffectGameObject* effectObj = nullptr;
-    bool isActivated = false;
-    bool activatedP1 = false;
-    bool activatedP2 = false;
-};
-
-template <typename E>
-void saveEffectActivation(E* e, bool& outP1, bool& outP2) {
-    if (!e) return;
-    if constexpr (requires { e->m_hasBeenActivated; }) {
-        outP1 = e->m_hasBeenActivated;
-    }
-    if constexpr (requires { e->m_hasBeenActivatedP2; }) {
-        outP2 = e->m_hasBeenActivatedP2;
-    }
-}
-
-template <typename E>
-void restoreEffectActivation(E* e, bool p1, bool p2) {
-    if (!e) return;
-    if constexpr (requires { e->m_hasBeenActivated; }) {
-        e->m_hasBeenActivated = p1;
-    }
-    if constexpr (requires { e->m_hasBeenActivatedP2; }) {
-        e->m_hasBeenActivatedP2 = p2;
-    }
-}
 
 template <typename P>
 void dirtyGhostRects(P* ghost) {
@@ -195,6 +193,17 @@ VehicleMode detectVehicle(PlayerObject* player) {
     return VehicleMode::Cube;
 }
 
+void setGhostVehicleMode(PlayerObject* ghost, VehicleMode mode) {
+    if (!ghost) return;
+    ghost->m_isShip = (mode == VehicleMode::Ship);
+    ghost->m_isBall = (mode == VehicleMode::Ball);
+    ghost->m_isBird = (mode == VehicleMode::UFO);
+    ghost->m_isDart = (mode == VehicleMode::Wave);
+    ghost->m_isRobot = (mode == VehicleMode::Robot);
+    ghost->m_isSpider = (mode == VehicleMode::Spider);
+    ghost->m_isSwing = (mode == VehicleMode::Swing);
+}
+
 bool isTapVehicle(VehicleMode mode) {
     return mode == VehicleMode::Cube ||
            mode == VehicleMode::Ball ||
@@ -224,74 +233,148 @@ const char* vehicleName(VehicleMode mode) {
     return "Cube";
 }
 
-bool isSpeedPortalID(int id) {
-    return id == 200 || id == 201 || id == 202 || id == 203 || id == 1334;
-}
-
-// Objetos de fisica que el fantasma SI puede activar (pads, orbes, portales de vehiculo/gravedad/tamano/velocidad)
-bool isGhostInteractivePhysicsObject(GameObject* obj) {
+// Clasifica objetos fisicos pasivos para simularlos localmente en el fantasma
+// SIN llamar nunca a funciones del nivel que cambien velocidad, musica, triggers o estado real.
+bool classifyPassiveObject(GameObject* obj, GhostObjectEntry& out) {
     if (!obj) return false;
-    auto type = obj->m_objectType;
-    int rawType = static_cast<int>(type);
+    out.obj = obj;
+    out.kind = GhostInteractKind::None;
 
-    if (rawType == 42 || rawType == 44) return true;
+    int rawType = static_cast<int>(obj->m_objectType);
+    if (rawType == 44) { // SpiderPad
+        out.kind = GhostInteractKind::SpiderPad;
+        return true;
+    }
 
-    switch (type) {
-        case GameObjectType::InverseGravityPortal:
-        case GameObjectType::NormalGravityPortal:
+    switch (obj->m_objectType) {
         case GameObjectType::CubePortal:
-        case GameObjectType::ShipPortal:
-        case GameObjectType::BallPortal:
-        case GameObjectType::UfoPortal:
-        case GameObjectType::WavePortal:
-        case GameObjectType::RobotPortal:
-        case GameObjectType::SpiderPortal:
-        case GameObjectType::SwingPortal:
-        case GameObjectType::RegularSizePortal:
-        case GameObjectType::MiniSizePortal:
-        case GameObjectType::YellowJumpPad:
-        case GameObjectType::PinkJumpPad:
-        case GameObjectType::RedJumpPad:
-        case GameObjectType::GravityPad:
-        case GameObjectType::YellowJumpRing:
-        case GameObjectType::PinkJumpRing:
-        case GameObjectType::RedJumpRing:
-        case GameObjectType::GravityRing:
-        case GameObjectType::GreenRing:
-        case GameObjectType::DropRing:
-        case GameObjectType::DashRing:
-        case GameObjectType::GravityDashRing:
-        case GameObjectType::SpiderOrb:
+            out.kind = GhostInteractKind::VehiclePortal;
+            out.targetVehicle = VehicleMode::Cube;
             return true;
-        case GameObjectType::Modifier:
-            return isSpeedPortalID(obj->m_objectID);
+        case GameObjectType::ShipPortal:
+            out.kind = GhostInteractKind::VehiclePortal;
+            out.targetVehicle = VehicleMode::Ship;
+            return true;
+        case GameObjectType::BallPortal:
+            out.kind = GhostInteractKind::VehiclePortal;
+            out.targetVehicle = VehicleMode::Ball;
+            return true;
+        case GameObjectType::UfoPortal:
+            out.kind = GhostInteractKind::VehiclePortal;
+            out.targetVehicle = VehicleMode::UFO;
+            return true;
+        case GameObjectType::WavePortal:
+            out.kind = GhostInteractKind::VehiclePortal;
+            out.targetVehicle = VehicleMode::Wave;
+            return true;
+        case GameObjectType::RobotPortal:
+            out.kind = GhostInteractKind::VehiclePortal;
+            out.targetVehicle = VehicleMode::Robot;
+            return true;
+        case GameObjectType::SpiderPortal:
+            out.kind = GhostInteractKind::VehiclePortal;
+            out.targetVehicle = VehicleMode::Spider;
+            return true;
+        case GameObjectType::SwingPortal:
+            out.kind = GhostInteractKind::VehiclePortal;
+            out.targetVehicle = VehicleMode::Swing;
+            return true;
+
+        case GameObjectType::InverseGravityPortal:
+            out.kind = GhostInteractKind::GravityPortal;
+            out.toUpsideDown = true;
+            return true;
+        case GameObjectType::NormalGravityPortal:
+            out.kind = GhostInteractKind::GravityPortal;
+            out.toUpsideDown = false;
+            return true;
+
+        case GameObjectType::RegularSizePortal:
+            out.kind = GhostInteractKind::SizePortal;
+            out.toMini = false;
+            return true;
+        case GameObjectType::MiniSizePortal:
+            out.kind = GhostInteractKind::SizePortal;
+            out.toMini = true;
+            return true;
+
+        case GameObjectType::YellowJumpPad:
+            out.kind = GhostInteractKind::JumpPad;
+            out.impulse = 15.2f;
+            return true;
+        case GameObjectType::PinkJumpPad:
+            out.kind = GhostInteractKind::JumpPad;
+            out.impulse = 10.6f;
+            return true;
+        case GameObjectType::RedJumpPad:
+            out.kind = GhostInteractKind::JumpPad;
+            out.impulse = 19.3f;
+            return true;
+        case GameObjectType::GravityPad:
+            out.kind = GhostInteractKind::GravityPad;
+            return true;
+
+        case GameObjectType::YellowJumpRing:
+            out.kind = GhostInteractKind::JumpOrb;
+            out.impulse = 11.18f;
+            return true;
+        case GameObjectType::PinkJumpRing:
+            out.kind = GhostInteractKind::JumpOrb;
+            out.impulse = 7.9f;
+            return true;
+        case GameObjectType::RedJumpRing:
+            out.kind = GhostInteractKind::JumpOrb;
+            out.impulse = 15.4f;
+            return true;
+        case GameObjectType::GravityRing:
+            out.kind = GhostInteractKind::GravityOrb;
+            return true;
+        case GameObjectType::GreenRing:
+            out.kind = GhostInteractKind::GreenOrb;
+            out.impulse = 11.18f;
+            return true;
+        case GameObjectType::DropRing:
+            out.kind = GhostInteractKind::DropOrb;
+            out.impulse = -13.5f;
+            return true;
+        case GameObjectType::SpiderOrb:
+            out.kind = GhostInteractKind::SpiderOrb;
+            return true;
+        case GameObjectType::DashRing:
+            out.kind = GhostInteractKind::DashOrb;
+            out.dashGravityFlip = false;
+            return true;
+        case GameObjectType::GravityDashRing:
+            out.kind = GhostInteractKind::DashOrb;
+            out.dashGravityFlip = true;
+            return true;
+
+        case GameObjectType::Modifier: {
+            int id = obj->m_objectID;
+            if (id == 200) { out.kind = GhostInteractKind::SpeedPortal; out.speedMult = 0.7f; return true; }
+            if (id == 201) { out.kind = GhostInteractKind::SpeedPortal; out.speedMult = 0.9f; return true; }
+            if (id == 202) { out.kind = GhostInteractKind::SpeedPortal; out.speedMult = 1.1f; return true; }
+            if (id == 203) { out.kind = GhostInteractKind::SpeedPortal; out.speedMult = 1.3f; return true; }
+            if (id == 1334) { out.kind = GhostInteractKind::SpeedPortal; out.speedMult = 1.6f; return true; }
+            return false;
+        }
         default:
             return false;
     }
 }
 
-ActivationSnapshot captureObjectSnapshot(GameObject* obj) {
-    ActivationSnapshot snap;
-    snap.obj = obj;
-    if (!obj) return snap;
-    snap.isActivated = obj->m_isActivated;
-    snap.effectObj = typeinfo_cast<EffectGameObject*>(obj);
-    saveEffectActivation(snap.effectObj, snap.activatedP1, snap.activatedP2);
-    return snap;
-}
-
-void updateObjectSnapshot(ActivationSnapshot& snap) {
-    if (!snap.obj) return;
-    snap.isActivated = snap.obj->m_isActivated;
-    saveEffectActivation(snap.effectObj, snap.activatedP1, snap.activatedP2);
-}
-
-void restoreSnapshots(std::vector<ActivationSnapshot> const& snapshots) {
-    for (auto const& snap : snapshots) {
-        if (!snap.obj) continue;
-        snap.obj->m_isActivated = snap.isActivated;
-        restoreEffectActivation(snap.effectObj, snap.activatedP1, snap.activatedP2);
+CCRect getExpandedObjectRect(GameObject* obj, float pad) {
+    CCRect r = obj->getObjectRect();
+    if (r.size.width <= 0.5f || r.size.height <= 0.5f) {
+        auto pos = obj->getPosition();
+        r = CCRect(pos.x - 15.f, pos.y - 15.f, 30.f, 30.f);
     }
+    return CCRect(
+        r.origin.x - pad,
+        r.origin.y - pad,
+        r.size.width + pad * 2.f,
+        r.size.height + pad * 2.f
+    );
 }
 
 } // namespace
@@ -560,9 +643,9 @@ public:
 };
 
 // ============================================================================
-// 2. MOTOR FANTASMA CON FISICA REAL DEL JUEGO (GJBaseGameLayer)
-// Activacion ESTRICTA solo dentro de [1 .. marginFrames] (ej. 16 frames hacia abajo)
-// + renderizado de trayectoria en tiempo real con CCDrawNode.
+// 2. MOTOR FANTASMA 100% AISLADO (GJBaseGameLayer)
+// Los fantasmas NUNCA activan objetos, triggers, velocidades ni portales del juego real:
+// leen el nivel de forma pasiva y simulan cada interaccion solo sobre si mismos.
 // ============================================================================
 class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
     struct Fields {
@@ -577,7 +660,7 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         PlayerObject* probeGhost = nullptr;
 
         size_t cachedObjectCount = 0;
-        std::vector<GameObject*> interactiveObjects;
+        std::vector<GhostObjectEntry> passiveObjects;
 
         std::deque<PendingAction> pendingQueue;
         int lastDelayTicks = 0;
@@ -591,9 +674,11 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         }
     };
 
+    // BLOQUEO TOTAL: mientras g_simulatingGhost esta activo o se trata de un clon fantasma,
+    // el motor del juego tiene PROHIBIDO activar cualquier objeto, portal, trigger o velocidad del nivel.
     bool canBeActivatedByPlayer(PlayerObject* player, EffectGameObject* obj) {
         if (g_simulatingGhost || isGhostPlayer(player)) {
-            return isGhostInteractivePhysicsObject(obj);
+            return false;
         }
         return GJBaseGameLayer::canBeActivatedByPlayer(player, obj);
     }
@@ -607,23 +692,24 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         return true;
     }
 
-    void ensureInteractiveCache() {
+    void ensurePassiveCache() {
         if (!m_objects) return;
         size_t count = static_cast<size_t>(m_objects->count());
         if (count == 0 || count == m_fields->cachedObjectCount) return;
 
-        m_fields->interactiveObjects.clear();
+        m_fields->passiveObjects.clear();
         for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
             if (!obj) continue;
-            if (isGhostInteractivePhysicsObject(obj)) {
-                m_fields->interactiveObjects.push_back(obj);
+            GhostObjectEntry entry;
+            if (classifyPassiveObject(obj, entry)) {
+                m_fields->passiveObjects.push_back(entry);
             }
         }
         std::sort(
-            m_fields->interactiveObjects.begin(),
-            m_fields->interactiveObjects.end(),
-            [](GameObject* a, GameObject* b) {
-                return a->getPositionX() < b->getPositionX();
+            m_fields->passiveObjects.begin(),
+            m_fields->passiveObjects.end(),
+            [](GhostObjectEntry const& a, GhostObjectEntry const& b) {
+                return a.obj->getPositionX() < b.obj->getPositionX();
             }
         );
         m_fields->cachedObjectCount = count;
@@ -697,18 +783,18 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         }
     }
 
-    void snapshotNearbyInteractive(float minX, float maxX, std::vector<ActivationSnapshot>& out) {
+    void gatherNearbyPassive(float minX, float maxX, std::vector<GhostObjectEntry>& out) {
         out.clear();
         auto it = std::lower_bound(
-            m_fields->interactiveObjects.begin(),
-            m_fields->interactiveObjects.end(),
+            m_fields->passiveObjects.begin(),
+            m_fields->passiveObjects.end(),
             minX,
-            [](GameObject* obj, float x) { return obj->getPositionX() < x; }
+            [](GhostObjectEntry const& e, float x) { return e.obj->getPositionX() < x; }
         );
-        for (; it != m_fields->interactiveObjects.end(); ++it) {
-            GameObject* obj = *it;
-            if (obj->getPositionX() > maxX) break;
-            out.push_back(captureObjectSnapshot(obj));
+        for (; it != m_fields->passiveObjects.end(); ++it) {
+            if (it->obj->getPositionX() > maxX) break;
+            if (it->obj->m_isDisabled) continue;
+            out.push_back(*it);
         }
     }
 
@@ -728,8 +814,155 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         dst->setOpacity(0);
     }
 
-    // Avanza un PlayerObject fantasma exactamente 1 tick real de GD (1/240 s)
-    bool stepGhostOneTick(PlayerObject* ghost) {
+    // Aplica portales y pads locales SOLO sobre las variables del fantasma (sin tocar el mundo real)
+    void applyLocalPassivePassives(
+        PlayerObject* ghost,
+        std::vector<GhostObjectEntry> const& nearby,
+        std::vector<GameObject*>& usedLocalIds
+    ) {
+        dirtyGhostRects(ghost);
+        CCRect gRect = ghost->getObjectRect();
+        if (gRect.size.width <= 0.5f || gRect.size.height <= 0.5f) {
+            CCPoint p = ghost->m_position;
+            float sz = ghost->m_vehicleSize < 0.8f ? 18.f : 30.f;
+            gRect = CCRect(p.x - sz * 0.5f, p.y - sz * 0.5f, sz, sz);
+        }
+
+        for (auto const& entry : nearby) {
+            if (entry.obj->m_isDisabled) continue;
+            if (std::find(usedLocalIds.begin(), usedLocalIds.end(), entry.obj) != usedLocalIds.end()) {
+                continue;
+            }
+
+            CCRect oRect = getExpandedObjectRect(entry.obj, 2.f);
+            if (!gRect.intersectsRect(oRect)) continue;
+
+            float gravDir = ghost->m_isUpsideDown ? 1.f : -1.f;
+            float miniScale = ghost->m_vehicleSize < 0.8f ? 0.8f : 1.0f;
+
+            switch (entry.kind) {
+                case GhostInteractKind::VehiclePortal:
+                    setGhostVehicleMode(ghost, entry.targetVehicle);
+                    usedLocalIds.push_back(entry.obj);
+                    break;
+                case GhostInteractKind::GravityPortal:
+                    ghost->m_isUpsideDown = entry.toUpsideDown;
+                    usedLocalIds.push_back(entry.obj);
+                    break;
+                case GhostInteractKind::SizePortal:
+                    ghost->m_vehicleSize = entry.toMini ? 0.6f : 1.0f;
+                    ghost->setScale(entry.toMini ? 0.6f : 1.0f);
+                    usedLocalIds.push_back(entry.obj);
+                    break;
+                case GhostInteractKind::SpeedPortal:
+                    // Modifica m_playerSpeed SOLO en el clon fantasma, nunca en el nivel real
+                    ghost->m_playerSpeed = entry.speedMult;
+                    usedLocalIds.push_back(entry.obj);
+                    break;
+                case GhostInteractKind::JumpPad:
+                    ghost->m_yVelocity = static_cast<double>(-gravDir * entry.impulse * miniScale);
+                    ghost->m_isOnGround = false;
+                    usedLocalIds.push_back(entry.obj);
+                    break;
+                case GhostInteractKind::GravityPad:
+                    ghost->m_isUpsideDown = !ghost->m_isUpsideDown;
+                    ghost->m_yVelocity = static_cast<double>((ghost->m_isUpsideDown ? 1.f : -1.f) * 4.5f);
+                    ghost->m_isOnGround = false;
+                    usedLocalIds.push_back(entry.obj);
+                    break;
+                case GhostInteractKind::SpiderPad:
+                    ghost->m_isUpsideDown = !ghost->m_isUpsideDown;
+                    ghost->m_yVelocity = static_cast<double>((ghost->m_isUpsideDown ? 1.f : -1.f) * 28.f);
+                    ghost->m_isOnGround = false;
+                    usedLocalIds.push_back(entry.obj);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    // Intenta activar un orbe en contacto SOLO en el estado interno del fantasma
+    bool tryTriggerLocalOrb(
+        PlayerObject* ghost,
+        std::vector<GhostObjectEntry> const& nearby,
+        std::vector<GameObject*>& usedLocalIds
+    ) {
+        dirtyGhostRects(ghost);
+        CCRect gRect = ghost->getObjectRect();
+        if (gRect.size.width <= 0.5f || gRect.size.height <= 0.5f) {
+            CCPoint p = ghost->m_position;
+            float sz = ghost->m_vehicleSize < 0.8f ? 18.f : 30.f;
+            gRect = CCRect(p.x - sz * 0.5f, p.y - sz * 0.5f, sz, sz);
+        }
+
+        for (auto const& entry : nearby) {
+            if (entry.obj->m_isDisabled) continue;
+            if (std::find(usedLocalIds.begin(), usedLocalIds.end(), entry.obj) != usedLocalIds.end()) {
+                continue;
+            }
+
+            // Orbes tienen margen de activacion generoso (+6 px)
+            CCRect oRect = getExpandedObjectRect(entry.obj, 6.f);
+            if (!gRect.intersectsRect(oRect)) continue;
+
+            float gravDir = ghost->m_isUpsideDown ? 1.f : -1.f;
+            float miniScale = ghost->m_vehicleSize < 0.8f ? 0.8f : 1.0f;
+
+            switch (entry.kind) {
+                case GhostInteractKind::JumpOrb:
+                    ghost->m_yVelocity = static_cast<double>(-gravDir * entry.impulse * miniScale);
+                    ghost->m_isOnGround = false;
+                    usedLocalIds.push_back(entry.obj);
+                    return true;
+                case GhostInteractKind::GravityOrb:
+                    ghost->m_isUpsideDown = !ghost->m_isUpsideDown;
+                    ghost->m_yVelocity = static_cast<double>((ghost->m_isUpsideDown ? 1.f : -1.f) * 3.5f);
+                    ghost->m_isOnGround = false;
+                    usedLocalIds.push_back(entry.obj);
+                    return true;
+                case GhostInteractKind::GreenOrb:
+                    ghost->m_isUpsideDown = !ghost->m_isUpsideDown;
+                    gravDir = ghost->m_isUpsideDown ? 1.f : -1.f;
+                    ghost->m_yVelocity = static_cast<double>(-gravDir * entry.impulse * miniScale);
+                    ghost->m_isOnGround = false;
+                    usedLocalIds.push_back(entry.obj);
+                    return true;
+                case GhostInteractKind::DropOrb:
+                    ghost->m_yVelocity = static_cast<double>(gravDir * std::fabs(entry.impulse));
+                    ghost->m_isOnGround = false;
+                    usedLocalIds.push_back(entry.obj);
+                    return true;
+                case GhostInteractKind::SpiderOrb:
+                    ghost->m_isUpsideDown = !ghost->m_isUpsideDown;
+                    ghost->m_yVelocity = static_cast<double>((ghost->m_isUpsideDown ? 1.f : -1.f) * 28.f);
+                    ghost->m_isOnGround = false;
+                    usedLocalIds.push_back(entry.obj);
+                    return true;
+                case GhostInteractKind::DashOrb:
+                    if (entry.dashGravityFlip) {
+                        ghost->m_isUpsideDown = !ghost->m_isUpsideDown;
+                    }
+                    ghost->m_yVelocity = 0.0;
+                    if constexpr (requires { ghost->m_isDashing = true; }) {
+                        ghost->m_isDashing = true;
+                    }
+                    usedLocalIds.push_back(entry.obj);
+                    return true;
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
+    // Avanza el fantasma 1 tick (1/240 s): solo fisica + colision con bloques/espinas,
+    // con efectos del mundo completamente bloqueados.
+    bool stepGhostOneTick(
+        PlayerObject* ghost,
+        std::vector<GhostObjectEntry> const& nearby,
+        std::vector<GameObject*>& usedLocalIds
+    ) {
         g_ghostDied = false;
 
         CCPoint beforePos = ghost->m_position;
@@ -747,23 +980,24 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         }
         dirtyGhostRects(ghost);
 
+        // Revisar colision contra bloques solidos y espinas (canBeActivatedByPlayer devuelve false)
         this->checkCollisions(ghost, TICK_DT_60, false);
         if (g_ghostDied || ghost->m_isDead) return false;
 
         ghost->setPosition(ghost->m_position);
         dirtyGhostRects(ghost);
+
+        // Aplicar portales/pads localmente sobre el fantasma sin afectar al juego real
+        applyLocalPassivePassives(ghost, nearby, usedLocalIds);
         return true;
     }
 
-    // Simula la accion `actionDown` desde `baseGhost` durante `lookaheadTicks`.
-    // En vehiculos de suelo (Cube/Robot/Ball/Spider), si el salto aterriza de forma segura
-    // y sobrevive 16 ticks (4 frames @ 60 FPS) en el suelo, el salto concluyo con exito
-    // y no culpa falsamente a obstaculos lejanos (> 16 frames despues).
     ProbeOutcome runProbeFromBase(
         PlayerObject* baseGhost,
         bool actionDown,
         int lookaheadTicks,
-        std::vector<ActivationSnapshot> const& snapshots
+        std::vector<GhostObjectEntry> const& nearby,
+        std::vector<GameObject*> const& baseUsedIds
     ) {
         auto* probe = m_fields->probeGhost;
         ProbeOutcome out;
@@ -772,28 +1006,25 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         out.survivalTicks = lookaheadTicks;
 
         syncGhostFrom(probe, baseGhost);
+        std::vector<GameObject*> localUsed = baseUsedIds;
 
         VehicleMode modeBefore = detectVehicle(probe);
         bool onGroundBefore = probe->m_isOnGround;
         bool upsideBefore = probe->m_isUpsideDown;
         double vyBefore = probe->m_yVelocity;
 
+        bool orbTriggered = false;
         if (actionDown) {
-            g_ghostDied = false;
-            dirtyGhostRects(probe);
-            this->checkCollisions(probe, 0.0f, false);
-            if (g_ghostDied || probe->m_isDead) {
-                restoreSnapshots(snapshots);
-                return {false, false, 0};
-            }
-
             probe->releaseButton(PlayerButton::Jump);
-            probe->pushButton(PlayerButton::Jump);
+            orbTriggered = tryTriggerLocalOrb(probe, nearby, localUsed);
+            if (!orbTriggered) {
+                probe->pushButton(PlayerButton::Jump);
+            }
         } else {
             probe->releaseButton(PlayerButton::Jump);
         }
 
-        if (actionDown && isGroundVehicle(modeBefore) && !onGroundBefore) {
+        if (actionDown && isGroundVehicle(modeBefore) && !onGroundBefore && !orbTriggered) {
             bool vyChanged = std::fabs(probe->m_yVelocity - vyBefore) > 1.0;
             bool gravChanged = (probe->m_isUpsideDown != upsideBefore);
             if (!vyChanged && !gravChanged) {
@@ -801,7 +1032,7 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
             }
         }
 
-        bool simulateQuickTapRelease = actionDown && isTapVehicle(modeBefore);
+        bool simulateQuickTapRelease = actionDown && isTapVehicle(modeBefore) && !orbTriggered;
         bool checkLandingComplete = actionDown && isGroundVehicle(modeBefore);
         bool leftGround = !probe->m_isOnGround;
         int safeLandTicks = 0;
@@ -811,10 +1042,9 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
                 probe->releaseButton(PlayerButton::Jump);
             }
 
-            if (!stepGhostOneTick(probe)) {
+            if (!stepGhostOneTick(probe, nearby, localUsed)) {
                 out.survivedAll = false;
                 out.survivalTicks = t;
-                restoreSnapshots(snapshots);
                 return out;
             }
 
@@ -825,32 +1055,27 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
                 }
             }
 
-            // Salida temprana limpia al aterrizar tras un salto de suelo (solo si cambio de vehiculo no paso)
             if (checkLandingComplete && detectVehicle(probe) == modeBefore) {
                 if (!probe->m_isOnGround) {
                     leftGround = true;
                     safeLandTicks = 0;
                 } else if (leftGround && t >= 12) {
                     safeLandTicks++;
-                    // 16 ticks = 4 frames @ 60 FPS seguros en suelo tras aterrizar -> salto completado
                     if (safeLandTicks >= 16) {
                         out.survivedAll = true;
                         out.survivalTicks = lookaheadTicks;
-                        restoreSnapshots(snapshots);
                         return out;
                     }
                 }
             }
         }
 
-        restoreSnapshots(snapshots);
         return out;
     }
 
     int computeLookaheadTicks(VehicleMode mode, int lookaheadFramesSetting) {
         int ticks = std::clamp(lookaheadFramesSetting, 8, 45) * TICKS_PER_FRAME60;
         if (mode == VehicleMode::Cube || mode == VehicleMode::Robot) {
-            // Cubre 1 salto completo (~100 ticks) + margen de aterrizaje (~16 ticks)
             return std::max(ticks, 116);
         }
         if (mode == VehicleMode::Wave || mode == VehicleMode::Ship) {
@@ -859,7 +1084,6 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         return std::max(ticks, 84);
     }
 
-    // Evaluacion rapida en vivo mientras una accion espera en la cola (solo 2 sondas: d=0 y d=2)
     bool evaluateLiveTrigger(
         bool actionDown,
         int lookaheadFramesSetting,
@@ -869,14 +1093,14 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         outNowSafe = false;
         outNextSafe = false;
         if (!ensureGhosts()) return false;
-        ensureInteractiveCache();
+        ensurePassiveCache();
 
         VehicleMode mode = detectVehicle(m_player1);
         int lookaheadTicks = computeLookaheadTicks(mode, lookaheadFramesSetting);
 
         float px = m_player1->m_position.x;
-        std::vector<ActivationSnapshot> snapshots;
-        snapshotNearbyInteractive(px - 90.f, px + 850.f, snapshots);
+        std::vector<GhostObjectEntry> nearby;
+        gatherNearbyPassive(px - 90.f, px + 850.f, nearby);
 
         g_simulatingGhost = true;
 
@@ -888,34 +1112,28 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
             prefix->pushButton(PlayerButton::Jump);
         }
 
-        ProbeOutcome nowOut = runProbeFromBase(prefix, actionDown, lookaheadTicks, snapshots);
+        std::vector<GameObject*> prefixUsed;
+        ProbeOutcome nowOut = runProbeFromBase(prefix, actionDown, lookaheadTicks, nearby, prefixUsed);
         outNowSafe = nowOut.survivedAll && nowOut.effective;
 
         bool prefixAlive = true;
         for (int s = 0; s < 2; ++s) {
-            if (!stepGhostOneTick(prefix)) {
+            if (!stepGhostOneTick(prefix, nearby, prefixUsed)) {
                 prefixAlive = false;
                 break;
             }
         }
         if (prefixAlive) {
-            std::vector<ActivationSnapshot> afterPrefixSnaps = snapshots;
-            for (auto& snap : afterPrefixSnaps) updateObjectSnapshot(snap);
-            ProbeOutcome nextOut = runProbeFromBase(prefix, actionDown, lookaheadTicks, afterPrefixSnaps);
+            ProbeOutcome nextOut = runProbeFromBase(prefix, actionDown, lookaheadTicks, nearby, prefixUsed);
             outNextSafe = nextOut.survivedAll && nextOut.effective;
         } else {
             outNextSafe = false;
         }
 
-        restoreSnapshots(snapshots);
         g_simulatingGhost = false;
         return true;
     }
 
-    // Busqueda ESTRICTA dentro de [0 .. maxDelayTicks] (ej. 16 frames hacia abajo).
-    // Si d = 0 ya es seguro -> ejecuta al instante.
-    // Si NO existe una ventana realmente segura y efectiva dentro de [1 .. maxDelayTicks]
-    // -> NO retiene el input (evita activarse antes de los 16 frames).
     DelayDecision findBestGhostDelay(
         bool actionDown,
         int maxDelayTicks,
@@ -925,15 +1143,15 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         if (!ensureGhosts()) {
             return {0, true, "NO_GHOST"};
         }
-        ensureInteractiveCache();
+        ensurePassiveCache();
 
         VehicleMode mode = detectVehicle(m_player1);
         int lookaheadTicks = computeLookaheadTicks(mode, lookaheadFramesSetting);
         int clampedMax = std::clamp(maxDelayTicks, 0, 120);
 
         float px = m_player1->m_position.x;
-        std::vector<ActivationSnapshot> snapshots;
-        snapshotNearbyInteractive(px - 90.f, px + 950.f, snapshots);
+        std::vector<GhostObjectEntry> nearby;
+        gatherNearbyPassive(px - 90.f, px + 950.f, nearby);
 
         auto startClock = std::chrono::steady_clock::now();
         g_simulatingGhost = true;
@@ -947,10 +1165,9 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
             prefix->pushButton(PlayerButton::Jump);
         }
 
-        // 1. Evaluar d = 0 (ejecutar ahora mismo)
-        ProbeOutcome nowOut = runProbeFromBase(prefix, actionDown, lookaheadTicks, snapshots);
+        std::vector<GameObject*> prefixUsed;
+        ProbeOutcome nowOut = runProbeFromBase(prefix, actionDown, lookaheadTicks, nearby, prefixUsed);
         if (!isAlreadyBuffered && nowOut.survivedAll && nowOut.effective) {
-            restoreSnapshots(snapshots);
             g_simulatingGhost = false;
             return {0, true, "SAFE0"};
         }
@@ -963,9 +1180,7 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         results.reserve(static_cast<size_t>(clampedMax / 4 + 4));
         results.push_back({0, nowOut});
 
-        // Escaneo en pasos de 4 ticks (1 frame @ 60 FPS) estrictamente hasta clampedMax (<= 16f)
         constexpr int STEP_TICKS = 4;
-        std::vector<ActivationSnapshot> prefixStateSnaps = snapshots;
 
         for (int d = STEP_TICKS; d <= clampedMax; d += STEP_TICKS) {
             auto nowClock = std::chrono::steady_clock::now();
@@ -974,11 +1189,9 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
                 break;
             }
 
-            restoreSnapshots(prefixStateSnaps);
-
             bool prefixAlive = true;
             for (int s = 0; s < STEP_TICKS; ++s) {
-                if (!stepGhostOneTick(prefix)) {
+                if (!stepGhostOneTick(prefix, nearby, prefixUsed)) {
                     prefixAlive = false;
                     break;
                 }
@@ -987,18 +1200,12 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
                 break;
             }
 
-            for (auto& snap : prefixStateSnaps) {
-                updateObjectSnapshot(snap);
-            }
-
-            ProbeOutcome probeOut = runProbeFromBase(prefix, actionDown, lookaheadTicks, prefixStateSnaps);
+            ProbeOutcome probeOut = runProbeFromBase(prefix, actionDown, lookaheadTicks, nearby, prefixUsed);
             results.push_back({d, probeOut});
         }
 
-        restoreSnapshots(snapshots);
         g_simulatingGhost = false;
 
-        // Buscar la ventana contigua mas amplia de frames realmente SEGUROS Y EFECTIVOS dentro de [0 .. clampedMax]
         int bestStartIdx = -1;
         int bestEndIdx = -1;
         int bestWinLen = 0;
@@ -1040,12 +1247,10 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
             return {chosenDelay, chosenDelay == 0, "GHOST_WIN"};
         }
 
-        // ESTRICTO: si no existe un frame seguro dentro del margen (ej. <= 16 frames),
-        // NO retener el clic ni el soltado; ejecutar inmediatamente.
         return {0, true, "FUERA_MARGEN"};
     }
 
-    // Dibuja en vivo el recorrido futuro exacto del jugador en coordenadas del nivel
+    // Dibuja el recorrido futuro del jugador de forma 100% pasiva y visual
     void renderPlayerTrajectory(CCDrawNode* drawNode) {
         if (!drawNode) return;
 
@@ -1057,7 +1262,7 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
             return;
         }
 
-        ensureInteractiveCache();
+        ensurePassiveCache();
         drawNode->setVisible(true);
         drawNode->clear();
 
@@ -1065,13 +1270,14 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         int trajTicks = std::clamp(lookaheadFrames * 3, 48, 96);
 
         float px = m_player1->m_position.x;
-        std::vector<ActivationSnapshot> snapshots;
-        snapshotNearbyInteractive(px - 90.f, px + 850.f, snapshots);
+        std::vector<GhostObjectEntry> nearby;
+        gatherNearbyPassive(px - 90.f, px + 850.f, nearby);
 
         g_simulatingGhost = true;
 
         auto* probe = m_fields->probeGhost;
         syncGhostFrom(probe, m_player1);
+        std::vector<GameObject*> localUsed;
 
         if (m_fields->actualHolding) {
             probe->pushButton(PlayerButton::Jump);
@@ -1104,10 +1310,10 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
                 actionPos = probe->m_position;
                 hasActionPos = true;
                 if (frontPending.down) {
-                    dirtyGhostRects(probe);
-                    this->checkCollisions(probe, 0.0f, false);
                     probe->releaseButton(PlayerButton::Jump);
-                    probe->pushButton(PlayerButton::Jump);
+                    if (!tryTriggerLocalOrb(probe, nearby, localUsed)) {
+                        probe->pushButton(PlayerButton::Jump);
+                    }
                 } else {
                     probe->releaseButton(PlayerButton::Jump);
                 }
@@ -1116,7 +1322,7 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
                 probe->releaseButton(PlayerButton::Jump);
             }
 
-            if (!stepGhostOneTick(probe)) {
+            if (!stepGhostOneTick(probe, nearby, localUsed)) {
                 died = true;
                 deathPos = probe->m_position;
                 pts.push_back(deathPos);
@@ -1128,16 +1334,15 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
             }
         }
 
-        restoreSnapshots(snapshots);
         g_simulatingGhost = false;
 
         if (pts.size() < 2) return;
 
         ccColor4F lineColor = hasPending
-            ? ccc4f(1.0f, 0.88f, 0.18f, 0.92f)   // Amarillo: trayectoria asistida en espera
+            ? ccc4f(1.0f, 0.88f, 0.18f, 0.92f)
             : (died
-                ? ccc4f(1.0f, 0.25f, 0.25f, 0.92f) // Rojo: trayectoria actual va a chocar
-                : ccc4f(0.22f, 1.0f, 0.55f, 0.88f)); // Verde: trayectoria actual segura
+                ? ccc4f(1.0f, 0.25f, 0.25f, 0.92f)
+                : ccc4f(0.22f, 1.0f, 0.55f, 0.88f));
 
         for (size_t i = 0; i + 1 < pts.size(); ++i) {
             drawNode->drawSegment(pts[i], pts[i + 1], 1.6f, lineColor);
@@ -1176,7 +1381,6 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
         int maxDelayTicks = marginFrames * TICKS_PER_FRAME60;
         double marginSec = static_cast<double>(maxDelayTicks) / PHYS_TPS;
 
-        // Toque rapido en Android: encolar SOLTAR detras del CLIC pendiente para no cancelarlo
         if (!down && !m_fields->pendingQueue.empty() && m_fields->pendingQueue.front().down) {
             if (m_fields->pendingQueue.back().down) {
                 PendingAction rel;
@@ -1194,7 +1398,6 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
             return;
         }
 
-        // Si habia un SOLTAR esperando y el jugador vuelve a tocar, cancelar el soltar pendiente
         if (down && !m_fields->pendingQueue.empty() && !m_fields->pendingQueue.front().down) {
             m_fields->pendingQueue.clear();
             if (m_fields->actualHolding) {
@@ -1240,7 +1443,7 @@ class $modify(FrameAssistGameLayer, GJBaseGameLayer) {
             m_fields->pendingQueue.clear();
             return;
         }
-        ensureInteractiveCache();
+        ensurePassiveCache();
 
         m_fields->elapsedTime += static_cast<double>(dt);
         m_fields->currentFrame60 = static_cast<int>(m_fields->elapsedTime * REF_FPS);
@@ -1356,7 +1559,7 @@ class $modify(FrameAssistPlayLayer, PlayLayer) {
 
         auto base = static_cast<FrameAssistGameLayer*>(static_cast<GJBaseGameLayer*>(this));
         base->resetAssistState();
-        base->ensureInteractiveCache();
+        base->ensurePassiveCache();
 
         auto winSize = CCDirector::get()->getWinSize();
         auto hud = CCLabelBMFont::create("F:0 Cube S:0 LISTO", "bigFont.fnt");
@@ -1424,7 +1627,7 @@ class $modify(FrameAssistPlayLayer, PlayLayer) {
         PlayLayer::resetLevel();
         auto base = static_cast<FrameAssistGameLayer*>(static_cast<GJBaseGameLayer*>(this));
         base->resetAssistState();
-        base->ensureInteractiveCache();
+        base->ensurePassiveCache();
         if (m_fields->trajDraw) {
             m_fields->trajDraw->clear();
         }
